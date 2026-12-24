@@ -59,10 +59,38 @@ const toStringValue = (arg: any): string => {
     return items.length === 0 ? '' : String(items[0] ?? '');
 };
 
+const isXPath2Context = (context: XPathContext): boolean =>
+    (context.xpathVersion !== undefined && context.xpathVersion !== '1.0') ||
+    (context.xsltVersion !== undefined && context.xsltVersion !== '1.0');
+
+const isEmptySequence = (arg: any): boolean =>
+    arg === null || arg === undefined || (Array.isArray(arg) && arg.length === 0);
+
+/**
+ * Converts a string to a number by XPath rules, not JavaScript's `Number()`,
+ * which also accepts hex/octal/binary literals and "Infinity".
+ * - XPath 1.0 §4.4: optional "-", digits with an optional fraction, nothing else.
+ * - XPath 2.0+: the xs:double lexical form (exponents, INF, NaN).
+ * Only XML whitespace (#x20, #x9, #xD, #xA) is trimmed.
+ */
+const parseXPathNumber = (text: string, context: XPathContext): number => {
+    const trimmed = text.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+
+    if (isXPath2Context(context)) {
+        if (trimmed === 'INF' || trimmed === '+INF') return Infinity;
+        if (trimmed === '-INF') return -Infinity;
+        return /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(trimmed) ? Number(trimmed) : NaN;
+    }
+
+    return /^-?(\d+(\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : NaN;
+};
+
 /** The numeric value of an argument, as `toStringValue` but for numbers. */
-const toNumberValue = (arg: any): number => {
+const toNumberValue = (arg: any, context: XPathContext): number => {
     const items = atomizeSequence(arg);
-    return items.length === 0 ? NaN : Number(items[0]);
+    if (items.length === 0) return NaN;
+    const first = items[0];
+    return typeof first === 'string' ? parseXPathNumber(first, context) : Number(first);
 };
 
 /**
@@ -121,13 +149,18 @@ const BUILT_IN_FUNCTIONS: Record<string, (context: XPathContext, ...args: any[])
     },
 
     // Numeric functions
-    abs: (_ctx, arg) => Math.abs(toNumberValue(arg)),
-    ceiling: (_ctx, arg) => Math.ceil(toNumberValue(arg)),
-    floor: (_ctx, arg) => Math.floor(toNumberValue(arg)),
-    round: (_ctx, arg) => Math.round(toNumberValue(arg)),
-    'round-half-to-even': (_ctx, arg, precision = 0) => {
-        const p = Math.pow(10, Number(precision));
-        const n = toNumberValue(arg) * p;
+    abs: (ctx, arg) =>
+        isXPath2Context(ctx) && isEmptySequence(arg) ? null : Math.abs(toNumberValue(arg, ctx)),
+    ceiling: (ctx, arg) =>
+        isXPath2Context(ctx) && isEmptySequence(arg) ? null : Math.ceil(toNumberValue(arg, ctx)),
+    floor: (ctx, arg) =>
+        isXPath2Context(ctx) && isEmptySequence(arg) ? null : Math.floor(toNumberValue(arg, ctx)),
+    round: (ctx, arg) =>
+        isXPath2Context(ctx) && isEmptySequence(arg) ? null : Math.round(toNumberValue(arg, ctx)),
+    'round-half-to-even': (ctx, arg, precision = 0) => {
+        if (isXPath2Context(ctx) && isEmptySequence(arg)) return null;
+        const p = Math.pow(10, toNumberValue(precision, ctx));
+        const n = toNumberValue(arg, ctx) * p;
         const floor = Math.floor(n);
         const decimal = n - floor;
         if (decimal === 0.5) {
@@ -135,7 +168,7 @@ const BUILT_IN_FUNCTIONS: Record<string, (context: XPathContext, ...args: any[])
         }
         return Math.round(n) / p;
     },
-    number: (_ctx, arg) => toNumberValue(arg),
+    number: (ctx, arg) => toNumberValue(arg, ctx),
 
     // Boolean functions
     true: () => true,
@@ -676,11 +709,14 @@ export class XPathFunctionCall extends XPathExpression {
             case 'sum':
                 return this.sum(evaluatedArgs, context);
             case 'floor':
-                return Math.floor(Number(evaluatedArgs[0]));
+                if (isXPath2Context(context) && isEmptySequence(evaluatedArgs[0])) return null;
+                return Math.floor(this.toNumber([evaluatedArgs[0]], context));
             case 'ceiling':
-                return Math.ceil(Number(evaluatedArgs[0]));
+                if (isXPath2Context(context) && isEmptySequence(evaluatedArgs[0])) return null;
+                return Math.ceil(this.toNumber([evaluatedArgs[0]], context));
             case 'round':
-                return Math.round(Number(evaluatedArgs[0]));
+                if (isXPath2Context(context) && isEmptySequence(evaluatedArgs[0])) return null;
+                return Math.round(this.toNumber([evaluatedArgs[0]], context));
 
             // JSON functions (XPath 3.1)
             case 'json-to-xml':
@@ -811,38 +847,24 @@ export class XPathFunctionCall extends XPathExpression {
         return !!value;
     }
 
-    /**
-     * Converts a string to a number by XPath rules, not JavaScript's `Number()`,
-     * which also accepts hex/octal/binary literals and "Infinity".
-     * - XPath 1.0 §4.4: optional "-", digits with an optional fraction, nothing else.
-     * - XPath 2.0+: the xs:double lexical form (exponents, INF, NaN).
-     * Only XML whitespace (#x20, #x9, #xD, #xA) is trimmed.
-     */
-    private parseXPathNumber(text: string, context: XPathContext): number {
-        const trimmed = text.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
-        const isXPath2 =
-            (context.xpathVersion !== undefined && context.xpathVersion !== '1.0') ||
-            (context.xsltVersion !== undefined && context.xsltVersion !== '1.0');
-
-        if (isXPath2) {
-            if (trimmed === 'INF' || trimmed === '+INF') return Infinity;
-            if (trimmed === '-INF') return -Infinity;
-            return /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(trimmed) ? Number(trimmed) : NaN;
-        }
-
-        return /^-?(\d+(\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : NaN;
-    }
-
     private toNumber(args: XPathResult[], context: XPathContext): number {
-        const toNumberFromString = (text: string): number => this.parseXPathNumber(text, context);
+        const toNumberFromString = (text: string): number => parseXPathNumber(text, context);
 
         if (args.length === 0) {
             return toNumberFromString(this.stringValue([], context));
         }
         const value = args[0];
 
+        if (value === null || value === undefined) {
+            return NaN;
+        }
+
         // Handle NodeValue objects from XSLT context (NumberValue, StringValue, etc.)
-        if (typeof value === 'object' && value !== null && 'numberValue' in value && typeof (value as any).numberValue === 'function') {
+        if (
+            typeof value === 'object' &&
+            'numberValue' in value &&
+            typeof (value as any).numberValue === 'function'
+        ) {
             return (value as any).numberValue();
         }
 
@@ -850,9 +872,16 @@ export class XPathFunctionCall extends XPathExpression {
         if (Array.isArray(value)) {
             if (value.length === 0) return NaN;
             const firstNode = value[0];
+            if (typeof firstNode === 'number' || typeof firstNode === 'boolean') {
+                return Number(firstNode);
+            }
             // Get the string value of the node first
             const stringValue = this.getNodeStringValue(firstNode);
             return toNumberFromString(stringValue);
+        }
+
+        if (typeof value === 'object' && 'nodeType' in value) {
+            return toNumberFromString(this.getNodeStringValue(value));
         }
 
         if (typeof value === 'string') {
@@ -1042,7 +1071,7 @@ export class XPathFunctionCall extends XPathExpression {
         if (!Array.isArray(nodeSet)) return 0;
         return (nodeSet as any[]).reduce(
             (acc: number, node: XPathNode) =>
-                acc + this.parseXPathNumber(this.getNodeStringValue(node), context),
+                acc + parseXPathNumber(this.getNodeStringValue(node), context),
             0
         );
     }
