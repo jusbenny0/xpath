@@ -5,10 +5,12 @@ on:
         branches:
             - main
             - master
+            - ci/**
     pull_request:
         branches:
             - main
             - master
+            - ci/**
     workflow_dispatch:
 
 permissions:
